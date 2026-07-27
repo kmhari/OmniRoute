@@ -1,3 +1,9 @@
+---
+title: "Request Tagging"
+version: 3.8.49
+lastUpdated: 2026-07-27
+---
+
 # Request Tagging (`x-omniroute-tag` / `x-omniroute-metadata`)
 
 Attach your own analytics dimensions to an LLM call, then slice usage and cost by
