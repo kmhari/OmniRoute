@@ -52,6 +52,10 @@ export type PersistAttemptLogsContext = {
   noLogEnabled: unknown;
   correlationId?: string | null;
   modelPinned?: boolean;
+  // Caller-supplied analytics dimensions parsed off x-omniroute-tag /
+  // x-omniroute-metadata. Both optional: untagged traffic is the norm.
+  tag?: string | null;
+  metadata?: Record<string, string> | null;
 };
 
 function toConnectionId(value: unknown): string | null {
@@ -110,6 +114,8 @@ export function persistAttemptLogs(args: PersistAttemptLogsArgs, ctx: PersistAtt
     noLogEnabled,
     correlationId,
     modelPinned,
+    tag,
+    metadata,
   } = ctx;
   const initialConnectionId = toConnectionId(connectionId);
   const finalConnectionId = toConnectionId(credentials?.connectionId) || initialConnectionId;
@@ -206,5 +212,7 @@ export function persistAttemptLogs(args: PersistAttemptLogsArgs, ctx: PersistAtt
     pipelinePayloads,
     correlationId,
     modelPinned: modelPinned || false,
+    tag: tag ?? null,
+    metadata: metadata ?? null,
   }).catch(() => {});
 }

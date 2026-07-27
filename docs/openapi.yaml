@@ -1083,6 +1083,9 @@ paths:
       description: OpenAI-compatible chat completions endpoint. Routes to configured providers.
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/OmniRouteTag"
+        - $ref: "#/components/parameters/OmniRouteMetadata"
       requestBody:
         required: true
         content:
@@ -2522,9 +2525,106 @@ paths:
           schema:
             type: integer
             default: 0
+        - name: tag
+          in: query
+          description: >-
+            Filter by the `x-omniroute-tag` supplied on the request. EXACT match —
+            `prod` does not match `prod-canary`.
+          schema:
+            type: string
+        - name: metadataKey
+          in: query
+          description: >-
+            Filter to rows whose `x-omniroute-metadata` contains this key.
+          schema:
+            type: string
+        - name: metadataValue
+          in: query
+          description: >-
+            Narrow `metadataKey` to an exact value. Ignored without `metadataKey`.
+          schema:
+            type: string
       responses:
         "200":
           description: Paginated call logs
+
+  /api/usage/by-tag:
+    get:
+      tags: [Usage]
+      summary: Usage aggregated by request tag
+      description: >-
+        Aggregates call logs by the `x-omniroute-tag` request header — requests,
+        errors, token totals and average latency per tag. Untagged rows are
+        EXCLUDED: mixing the untagged long tail into a tag report distorts every
+        segment's share. Optionally sub-groups by an `x-omniroute-metadata` key.
+      parameters:
+        - name: since
+          in: query
+          description: ISO timestamp, inclusive lower bound.
+          schema:
+            type: string
+            format: date-time
+        - name: until
+          in: query
+          description: ISO timestamp, inclusive upper bound.
+          schema:
+            type: string
+            format: date-time
+        - name: metadataKey
+          in: query
+          description: >-
+            Additionally group by this metadata field, e.g. `environment` yields
+            one row per tag+environment pair.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+            minimum: 1
+            maximum: 500
+      responses:
+        "200":
+          description: Per-tag usage rows
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tags:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        tag:
+                          type: string
+                        metadataValue:
+                          type: string
+                          nullable: true
+                        requests:
+                          type: integer
+                        errors:
+                          type: integer
+                        tokensIn:
+                          type: integer
+                        tokensOut:
+                          type: integer
+                        tokensCacheRead:
+                          type: integer
+                        tokensReasoning:
+                          type: integer
+                        avgDurationMs:
+                          type: integer
+                        firstSeen:
+                          type: string
+                        lastSeen:
+                          type: string
+                  totalRequests:
+                    type: integer
+                  groupedByMetadataKey:
+                    type: string
+                    nullable: true
 
   /api/usage/call-logs/{id}:
     get:
@@ -5762,6 +5862,35 @@ components:
       required: true
       schema:
         type: string
+
+    OmniRouteTag:
+      name: x-omniroute-tag
+      in: header
+      required: false
+      description: >-
+        One short label recorded on the call log so usage and cost can be sliced
+        by feature, environment, tenant, etc. Max 64 chars; longer values are
+        truncated, not rejected. Purely observability — a malformed value is
+        dropped and the request still proceeds. Query it back via
+        `/api/usage/by-tag` or the `tag` filter on `/api/usage/call-logs`.
+      schema:
+        type: string
+        maxLength: 64
+      example: checkout-summarizer
+
+    OmniRouteMetadata:
+      name: x-omniroute-metadata
+      in: header
+      required: false
+      description: >-
+        Flat JSON object of extra dimensions recorded on the call log. Values are
+        coerced to strings; nested objects and arrays are dropped. Bounds: 2048
+        bytes raw, 16 keys, 64-char keys, 256-char values — exceeding the raw byte
+        cap discards the whole header. Like `x-omniroute-tag` this never affects
+        routing; malformed JSON is ignored and the request proceeds.
+      schema:
+        type: string
+      example: '{"environment":"prod","feature":"chat","user_id":"u_42"}'
 
   responses:
     Unauthorized:

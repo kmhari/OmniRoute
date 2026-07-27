@@ -187,6 +187,17 @@ export function ensureCallLogsColumns(db: SqliteDatabase) {
       db.exec("ALTER TABLE call_logs ADD COLUMN model_pinned INTEGER DEFAULT 0");
       console.log("[DB] Added call_logs.model_pinned column");
     }
+    // Per-request tagging (x-omniroute-tag / x-omniroute-metadata). Mirrors
+    // migration 123 so a DB created before the migration runner reaches it still
+    // converges — this guard is what makes the column add idempotent.
+    if (!columnNames.has("tag")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN tag TEXT DEFAULT NULL");
+      console.log("[DB] Added call_logs.tag column");
+    }
+    if (!columnNames.has("metadata")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN metadata TEXT DEFAULT NULL");
+      console.log("[DB] Added call_logs.metadata column");
+    }
 
     db.exec(
       "CREATE INDEX IF NOT EXISTS idx_call_logs_requested_model ON call_logs(requested_model)"
@@ -196,6 +207,10 @@ export function ensureCallLogsColumns(db: SqliteDatabase) {
       "CREATE INDEX IF NOT EXISTS idx_cl_combo_target ON call_logs(combo_name, combo_execution_key, timestamp)"
     );
     db.exec("CREATE INDEX IF NOT EXISTS idx_cl_correlation_id ON call_logs(correlation_id)");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_cl_tag ON call_logs(tag) WHERE tag IS NOT NULL");
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_cl_tag_timestamp ON call_logs(tag, timestamp) WHERE tag IS NOT NULL"
+    );
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
     console.warn("[DB] Failed to verify call_logs schema:", message);

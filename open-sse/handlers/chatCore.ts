@@ -25,6 +25,7 @@ import {
   resolveCompressionHeader,
   isStripReasoningRequested,
 } from "./chatCore/headers.ts";
+import { readRequestTagging } from "../utils/requestTagging.ts";
 import { markCodexScopeRateLimited } from "./chatCore/codexFailover.ts";
 import { isCodexOriginatedHeaders } from "../config/codexIdentity.ts";
 import { trackDevice, extractIpFromHeaders } from "../services/deviceTracker.ts";
@@ -804,6 +805,11 @@ export async function handleChatCore({
           clientRawRequest?.headers ?? null,
           "x-omniroute-session-id"
         )) || skillRequestId;
+  // Caller-supplied analytics dimensions. Parsed ONCE per request (not per
+  // attempt) so every combo target / retry of the same request carries the same
+  // tag — otherwise a fallback attempt would land untagged and under-report the
+  // segment's true cost.
+  const requestTagging = readRequestTagging(clientRawRequest?.headers ?? null);
   // persistAttemptLogs extracted to chatCore/attemptLogging.ts (#3501); bind the per-request context
   // once so the 16 call sites keep passing only the per-attempt args (byte-identical).
   const persistAttemptLogs = (args: PersistAttemptLogsArgs) =>
@@ -830,6 +836,8 @@ export async function handleChatCore({
       noLogEnabled,
       correlationId,
       modelPinned,
+      tag: requestTagging.tag,
+      metadata: requestTagging.metadata,
     });
 
   // Primary path: merge client model id + alias target so config on either key applies; resolved

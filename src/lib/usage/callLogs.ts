@@ -25,6 +25,11 @@ import { protectPayloadForLog, parseStoredPayload } from "../logPayloads";
 import { getCallLogMaxEntries, getCallLogRetentionDays, getCallLogsTableMaxRows } from "../logEnv";
 import { pickDisplayValue } from "@/shared/utils/maskEmail";
 import {
+  parseRequestMetadataHeader,
+  parseRequestTagHeader,
+  serializeRequestMetadata,
+} from "@omniroute/open-sse/utils/requestTagging.ts";
+import {
   CALL_LOGS_DIR,
   cleanupEmptyCallLogDirs,
   deleteCallArtifact,
@@ -92,6 +97,8 @@ type CallLogSummaryRow = {
   resolved_account?: string | null;
   correlation_id?: string | null;
   model_pinned?: number | null;
+  tag?: string | null;
+  metadata?: string | null;
 };
 
 const RESOLVED_ACCOUNT_SQL = "COALESCE(NULLIF(pc.name, ''), NULLIF(pc.email, ''), cl.account)";
@@ -515,7 +522,25 @@ function mapSummaryRow(row: CallLogSummaryRow) {
     hasPipelineDetails: toNumber(row.has_pipeline_details) === 1,
     correlationId: row.correlation_id || null,
     modelPinned: toNumber(row.model_pinned) === 1,
+    tag: row.tag || null,
+    metadata: parseStoredMetadata(row.metadata),
   };
+}
+
+/**
+ * Decode the call_logs.metadata JSON column back into an object. Returns null on
+ * anything unparseable so a hand-edited or truncated row degrades to "untagged"
+ * instead of breaking the whole log listing.
+ */
+function parseStoredMetadata(raw: unknown): Record<string, string> | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as Record<string, string>;
+  } catch {
+    return null;
+  }
 }
 
 function buildLegacyPipelinePayloads(id: string) {
@@ -604,6 +629,15 @@ export async function saveCallLog(entry: any) {
         toStringOrNull(entry.comboExecutionKey) || toStringOrNull(entry.comboStepId),
       correlationId: entry.correlationId || null,
       modelPinned: entry.modelPinned ? 1 : 0,
+      // Caller-supplied analytics dimensions (x-omniroute-tag / -metadata).
+      // Already bounded + sanitized at parse time; re-parsed defensively here so
+      // a non-HTTP caller (skills, batch replay) cannot write an unbounded blob.
+      tag: parseRequestTagHeader(entry.tag),
+      metadata: serializeRequestMetadata(
+        typeof entry.metadata === "string"
+          ? parseRequestMetadataHeader(entry.metadata)
+          : parseRequestMetadataHeader(JSON.stringify(entry.metadata ?? null))
+      ),
     };
 
     const requestSummary = noLogEnabled
@@ -652,7 +686,7 @@ export async function saveCallLog(entry: any) {
         combo_name, combo_step_id, combo_execution_key, error_summary, detail_state,
         artifact_relpath, artifact_size_bytes, artifact_sha256,
         has_request_body, has_response_body, has_pipeline_details, request_summary,
-        correlation_id, model_pinned
+        correlation_id, model_pinned, tag, metadata
       )
       VALUES (
         @id, @timestamp, @method, @path, @status, @model, @requestedModel, @provider,
@@ -663,7 +697,7 @@ export async function saveCallLog(entry: any) {
         @comboName, @comboStepId, @comboExecutionKey, @errorSummary, @detailState,
         @artifactRelPath, @artifactSizeBytes, @artifactSha256,
         @hasRequestBody, @hasResponseBody, @hasPipelineDetails, @requestSummary,
-        @correlationId, @modelPinned
+        @correlationId, @modelPinned, @tag, @metadata
       )
     `
     ).run({
@@ -783,6 +817,24 @@ export async function getCallLogs(filter: any = {}) {
   if (filter.correlationId) {
     conditions.push("cl.correlation_id LIKE @correlationId");
     params.correlationId = `%${filter.correlationId}%`;
+  }
+  // Tag filter is an EXACT match (not LIKE): tags are a controlled vocabulary the
+  // caller chooses, so substring matching would silently merge "prod" into
+  // "prod-canary" and overstate the segment.
+  if (filter.tag) {
+    conditions.push("cl.tag = @tag");
+    params.tag = String(filter.tag);
+  }
+  // Metadata filter: `metadataKey` alone matches rows having that key at all;
+  // adding `metadataValue` narrows to an exact value. json_extract keeps this a
+  // parameterized lookup — the key is never interpolated into the SQL text.
+  if (filter.metadataKey) {
+    conditions.push("json_extract(cl.metadata, '$.' || @metadataKey) IS NOT NULL");
+    params.metadataKey = String(filter.metadataKey);
+    if (filter.metadataValue) {
+      conditions.push("json_extract(cl.metadata, '$.' || @metadataKey) = @metadataValue");
+      params.metadataValue = String(filter.metadataValue);
+    }
   }
   if (filter.combo) {
     conditions.push("cl.combo_name IS NOT NULL");
@@ -925,4 +977,98 @@ export async function exportCallLogsSince(since: string) {
     if (log) logs.push(log);
   }
   return logs;
+}
+
+export type TagUsageRow = {
+  tag: string;
+  requests: number;
+  errors: number;
+  tokensIn: number;
+  tokensOut: number;
+  tokensCacheRead: number;
+  tokensReasoning: number;
+  avgDurationMs: number;
+  firstSeen: string;
+  lastSeen: string;
+};
+
+/**
+ * Aggregate call logs by `x-omniroute-tag`, newest activity first.
+ *
+ * Untagged rows are EXCLUDED rather than bucketed under "(none)": mixing the
+ * long tail of untagged traffic into a tag report makes every segment's share
+ * look wrong. Callers that want the untagged total should read the overall
+ * usage summary and subtract.
+ *
+ * `metadataKey`, when given, additionally groups by that metadata field, so a
+ * caller can ask "requests per environment" without a second column.
+ */
+export function getUsageByTag(
+  options: {
+    since?: string | null;
+    until?: string | null;
+    metadataKey?: string | null;
+    limit?: number;
+  } = {}
+): Array<TagUsageRow & { metadataValue?: string | null }> {
+  const db = getDbInstance();
+  const conditions: string[] = ["tag IS NOT NULL"];
+  const params: Record<string, unknown> = {};
+
+  if (options.since) {
+    conditions.push("timestamp >= @since");
+    params.since = String(options.since);
+  }
+  if (options.until) {
+    conditions.push("timestamp <= @until");
+    params.until = String(options.until);
+  }
+
+  const groupsMetadata = Boolean(options.metadataKey);
+  if (groupsMetadata) params.metadataKey = String(options.metadataKey);
+  // json_extract with a bound key — the key is a parameter, never interpolated.
+  const metadataExpr = groupsMetadata ? "json_extract(metadata, '$.' || @metadataKey)" : "NULL";
+
+  const limit = Number.isFinite(options.limit)
+    ? Math.max(1, Math.min(Number(options.limit), 500))
+    : 100;
+  params.limit = limit;
+
+  const rows = db
+    .prepare(
+      `
+      SELECT
+        tag,
+        ${metadataExpr} AS metadata_value,
+        COUNT(*) AS requests,
+        SUM(CASE WHEN status >= 400 OR status = 0 THEN 1 ELSE 0 END) AS errors,
+        COALESCE(SUM(tokens_in), 0) AS tokens_in,
+        COALESCE(SUM(tokens_out), 0) AS tokens_out,
+        COALESCE(SUM(tokens_cache_read), 0) AS tokens_cache_read,
+        COALESCE(SUM(tokens_reasoning), 0) AS tokens_reasoning,
+        COALESCE(AVG(duration), 0) AS avg_duration,
+        MIN(timestamp) AS first_seen,
+        MAX(timestamp) AS last_seen
+      FROM call_logs
+      WHERE ${conditions.join(" AND ")}
+      GROUP BY tag${groupsMetadata ? ", metadata_value" : ""}
+      ORDER BY last_seen DESC
+      LIMIT @limit
+    `
+    )
+    .all(params) as Array<Record<string, unknown>>;
+
+  return rows.map((row) => ({
+    tag: String(row.tag),
+    ...(groupsMetadata ? { metadataValue: (row.metadata_value as string) ?? null } : {}),
+    requests: toNumber(row.requests),
+    errors: toNumber(row.errors),
+    tokensIn: toNumber(row.tokens_in),
+    tokensOut: toNumber(row.tokens_out),
+    tokensCacheRead: toNumber(row.tokens_cache_read),
+    tokensReasoning: toNumber(row.tokens_reasoning),
+    avgDurationMs: Math.round(toNumber(row.avg_duration)),
+    firstSeen: String(row.first_seen ?? ""),
+    lastSeen: String(row.last_seen ?? ""),
+  }));
 }

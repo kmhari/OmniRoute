@@ -342,10 +342,14 @@ const SCHEMA_SQL = `
     has_response_body INTEGER DEFAULT 0,
     has_pipeline_details INTEGER DEFAULT 0,
     request_summary TEXT,
-    correlation_id TEXT
+    correlation_id TEXT,
+    tag TEXT DEFAULT NULL,
+    metadata TEXT DEFAULT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_cl_timestamp ON call_logs(timestamp);
   CREATE INDEX IF NOT EXISTS idx_cl_status ON call_logs(status);
+  CREATE INDEX IF NOT EXISTS idx_cl_tag ON call_logs(tag) WHERE tag IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_cl_tag_timestamp ON call_logs(tag, timestamp) WHERE tag IS NOT NULL;
 
   CREATE TABLE IF NOT EXISTS proxy_logs (
     id TEXT PRIMARY KEY,
